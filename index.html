@@ -180,20 +180,214 @@
         return raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
       }
 
-      function isTimestampToken(token) {
-        return /^(\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{3}(?:\s+.*)?$/.test(token.trim());
+      function parseTimestampToken(rawToken) {
+        const token = (rawToken || "").trim();
+        const match = token.match(/^(\d{1,2}(?::\d{1,2}){0,2})(?:[,.](\d{1,3}))?$/);
+        if (!match) return null;
+
+        const unitValues = match[1].split(":").map((v) => Number(v));
+        if (unitValues.some((v) => Number.isNaN(v))) return null;
+
+        let hours = 0;
+        let minutes = 0;
+        let seconds = 0;
+
+        if (unitValues.length === 3) {
+          [hours, minutes, seconds] = unitValues;
+        } else if (unitValues.length === 2) {
+          [minutes, seconds] = unitValues;
+        } else {
+          [seconds] = unitValues;
+        }
+
+        // Overflow normalization for malformed values (e.g., 00:75,300).
+        minutes += Math.floor(seconds / 60);
+        seconds %= 60;
+        hours += Math.floor(minutes / 60);
+        minutes %= 60;
+
+        const msRaw = (match[2] || "0").padEnd(3, "0").slice(0, 3);
+        const milliseconds = Number(msRaw);
+        if (Number.isNaN(milliseconds)) return null;
+
+        const ms = (hours * 60 * 60 + minutes * 60 + seconds) * 1000 + milliseconds;
+
+        return { ms, unitCount: unitValues.length };
+      }
+
+      function parseTimecodeLine(line) {
+        const raw = line.trim();
+        if (!raw.includes("-->")) return null;
+
+        const arrowIndex = raw.indexOf("-->");
+        const leftRaw = raw.slice(0, arrowIndex).trim();
+        const rightRaw = raw.slice(arrowIndex + 3).trim();
+        const leftMatch = leftRaw.match(/^(\d{1,2}(?::\d{1,2}){0,2}(?:[,.]\d{1,3})?)(.*)$/);
+        const rightMatch = rightRaw.match(/^(\d{1,2}(?::\d{1,2}){0,2}(?:[,.]\d{1,3})?)(.*)$/);
+        if (!leftMatch && !rightMatch) return null;
+
+        const startToken = leftMatch ? leftMatch[1] : "";
+        const endToken = rightMatch ? rightMatch[1] : "";
+        const startParsed = leftMatch ? parseTimestampToken(startToken) : null;
+        const endParsed = rightMatch ? parseTimestampToken(endToken) : null;
+        if (!startParsed && !endParsed) return null;
+
+        const startSuffix = leftMatch ? leftMatch[2].trim() : "";
+        const endSuffix = rightMatch ? rightMatch[2].trim() : "";
+
+        return {
+          startParsed,
+          endParsed,
+          startSuffix,
+          endSuffix,
+        };
       }
 
       function isTimecodeLine(line) {
-        const raw = line.trim();
-        if (!raw.includes("-->")) return false;
+        return parseTimecodeLine(line) !== null;
+      }
 
-        const parts = raw.split("-->");
-        if (parts.length !== 2) return false;
+      function formatTimestamp(ms) {
+        const safe = Math.max(0, Math.round(ms || 0));
+        const h = Math.floor(safe / 3600000);
+        const m = Math.floor((safe % 3600000) / 60000);
+        const s = Math.floor((safe % 60000) / 1000);
+        const millis = safe % 1000;
+        return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(
+          s
+        ).padStart(2, "0")},${String(millis).padStart(3, "0")}`;
+      }
 
-        const start = parts[0].trim();
-        const end = parts[1].trim();
-        return isTimestampToken(start) && isTimestampToken(end);
+      function alignToNearestHour(ms, referenceMs) {
+        if (referenceMs == null) return ms;
+
+        let best = Math.max(0, ms);
+        let bestDiff = Math.abs(best - referenceMs);
+
+        for (let hourOffset = -12; hourOffset <= 12; hourOffset += 1) {
+          const candidate = ms + hourOffset * 3600000;
+          if (candidate < 0) continue;
+
+          const diff = Math.abs(candidate - referenceMs);
+          if (diff < bestDiff) {
+            best = candidate;
+            bestDiff = diff;
+          }
+        }
+
+        return best;
+      }
+
+      function inferDefaultCueDuration(cues) {
+        const durations = cues
+          .map((cue) => {
+            if (cue.startMs == null || cue.endMs == null) return null;
+            const duration = cue.endMs - cue.startMs;
+            if (duration <= 0 || duration > 120000) return null;
+            return duration;
+          })
+          .filter((v) => v != null)
+          .sort((a, b) => a - b);
+
+        if (!durations.length) return 2500;
+        return durations[Math.floor(durations.length / 2)];
+      }
+
+      function normalizeAndFixSrtTimings(raw) {
+        const spaced = normalizeSrtSpacing(raw);
+        const lines = spaced.split("\n");
+        const cues = [];
+
+        for (let i = 0; i < lines.length; i += 1) {
+          const parsed = parseTimecodeLine(lines[i]);
+          if (!parsed) continue;
+
+          let startMs = parsed.startParsed ? parsed.startParsed.ms : null;
+          let endMs = parsed.endParsed ? parsed.endParsed.ms : null;
+
+          if (
+            parsed.startParsed &&
+            parsed.endParsed &&
+            parsed.startParsed.unitCount < 3 &&
+            parsed.endParsed.unitCount === 3
+          ) {
+            startMs = alignToNearestHour(startMs, endMs);
+          }
+
+          if (
+            parsed.startParsed &&
+            parsed.endParsed &&
+            parsed.endParsed.unitCount < 3 &&
+            parsed.startParsed.unitCount === 3
+          ) {
+            endMs = alignToNearestHour(endMs, startMs);
+          }
+
+          cues.push({
+            lineIndex: i,
+            startMs,
+            endMs,
+            startSuffix: parsed.startSuffix,
+            endSuffix: parsed.endSuffix,
+          });
+        }
+
+        if (!cues.length) {
+          return spaced;
+        }
+
+        const defaultDuration = inferDefaultCueDuration(cues);
+
+        for (let i = 0; i < cues.length; i += 1) {
+          const cue = cues[i];
+          const prevEnd = i > 0 ? cues[i - 1].endMs : null;
+          const nextStart = i + 1 < cues.length ? cues[i + 1].startMs : null;
+
+          if (cue.startMs == null) {
+            if (prevEnd != null) cue.startMs = prevEnd;
+            else if (cue.endMs != null) cue.startMs = Math.max(0, cue.endMs - defaultDuration);
+            else cue.startMs = 0;
+          }
+
+          if (prevEnd != null && cue.startMs < prevEnd) {
+            cue.startMs = prevEnd;
+          }
+
+          if (cue.endMs == null) {
+            if (nextStart != null && nextStart > cue.startMs) cue.endMs = nextStart;
+            else cue.endMs = cue.startMs + defaultDuration;
+          }
+
+          if (cue.endMs <= cue.startMs) {
+            if (nextStart != null && nextStart > cue.startMs) cue.endMs = nextStart;
+            else cue.endMs = cue.startMs + defaultDuration;
+          }
+
+          if (cue.endMs <= cue.startMs) {
+            cue.endMs = cue.startMs + 500;
+          }
+        }
+
+        for (let i = 1; i < cues.length; i += 1) {
+          if (cues[i].startMs < cues[i - 1].endMs) {
+            cues[i].startMs = cues[i - 1].endMs;
+          }
+
+          if (cues[i].endMs <= cues[i].startMs) {
+            cues[i].endMs = cues[i].startMs + 500;
+          }
+        }
+
+        for (let i = 0; i < cues.length; i += 1) {
+          const cue = cues[i];
+          const start = formatTimestamp(cue.startMs);
+          const end = formatTimestamp(cue.endMs);
+          const startSuffix = cue.startSuffix ? ` ${cue.startSuffix}` : "";
+          const endSuffix = cue.endSuffix ? ` ${cue.endSuffix}` : "";
+          lines[cue.lineIndex] = `${start}${startSuffix} --> ${end}${endSuffix}`;
+        }
+
+        return lines.join("\n").trim();
       }
 
       function normalizeSrtSpacing(raw) {
@@ -276,7 +470,7 @@
       function prepareTextForDownload(text) {
         const normalized = normalizeLineEndings(text);
         if (!isLikelySrt(normalized)) return normalized;
-        return normalizeSrtSpacing(normalized);
+        return normalizeAndFixSrtTimings(normalized);
       }
 
       function isKakaoInApp() {
