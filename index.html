@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TextCopy</title>
+    <style>
+      :root {
+        --bg: #f5f6f8;
+        --card: #ffffff;
+        --text: #202226;
+        --muted: #636a75;
+        --accent: #0b57d0;
+        --accent-pressed: #0845a5;
+        --border: #d5d9e1;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+        background: linear-gradient(170deg, #f8fafc 0%, #eef2f7 100%);
+        color: var(--text);
+      }
+
+      .page {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 24px 16px 32px;
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px;
+        box-shadow: 0 6px 24px rgba(18, 37, 63, 0.08);
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 1.25rem;
+      }
+
+      .hint {
+        margin: 0 0 16px;
+        color: var(--muted);
+        font-size: 0.92rem;
+        line-height: 1.45;
+      }
+
+      label {
+        display: block;
+        margin: 10px 0 8px;
+        font-weight: 600;
+        font-size: 0.95rem;
+      }
+
+      .filename-row {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+      }
+
+      input,
+      textarea,
+      button {
+        font: inherit;
+      }
+
+      input,
+      textarea {
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        outline: none;
+        background: #fff;
+      }
+
+      input:focus,
+      textarea:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12);
+      }
+
+      textarea {
+        min-height: 300px;
+        resize: vertical;
+        line-height: 1.45;
+      }
+
+      button {
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 14px;
+        cursor: pointer;
+      }
+
+      .secondary {
+        background: #eef3ff;
+        color: #184393;
+      }
+
+      .secondary:active {
+        background: #dde8ff;
+      }
+
+      .primary {
+        width: 100%;
+        margin-top: 12px;
+        background: var(--accent);
+        color: #fff;
+        font-weight: 700;
+      }
+
+      .primary:active {
+        background: var(--accent-pressed);
+      }
+
+      .status {
+        margin: 10px 0 0;
+        min-height: 1.3em;
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+
+      @media (max-width: 600px) {
+        .card {
+          padding: 14px;
+          border-radius: 12px;
+        }
+
+        .filename-row {
+          grid-template-columns: 1fr;
+        }
+
+        .secondary {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <section class="card">
+        <h1>텍스트 → TXT 변환</h1>
+        <p class="hint">
+          SRT를 붙여넣으면 첫 자막 문장을 파일명으로 자동 제안합니다. 필요하면 파일명을 직접
+          수정한 뒤 다운로드하세요.
+        </p>
+
+        <label for="filename">파일명</label>
+        <div class="filename-row">
+          <input id="filename" type="text" value="caption.txt" />
+          <button class="secondary" id="autoNameBtn" type="button">자동 파일명</button>
+        </div>
+
+        <label for="content">내용</label>
+        <textarea id="content" placeholder="여기에 SRT 또는 일반 텍스트를 붙여넣으세요."></textarea>
+
+        <button class="primary" id="downloadBtn" type="button">변환 후 다운로드</button>
+        <p class="status" id="status"></p>
+      </section>
+    </main>
+
+    <script>
+      const contentEl = document.getElementById("content");
+      const filenameEl = document.getElementById("filename");
+      const autoNameBtn = document.getElementById("autoNameBtn");
+      const downloadBtn = document.getElementById("downloadBtn");
+      const statusEl = document.getElementById("status");
+
+      let filenameTouched = false;
+
+      function parseFirstCaptionText(raw) {
+        const normalized = raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
+        const lines = normalized.split("\n");
+
+        for (let i = 0; i < lines.length; i += 1) {
+          if (!lines[i].includes("-->")) continue;
+
+          const textLines = [];
+          for (let j = i + 1; j < lines.length; j += 1) {
+            const line = lines[j].trim();
+
+            if (!line) {
+              if (textLines.length) break;
+              continue;
+            }
+
+            textLines.push(line);
+          }
+
+          if (textLines.length) {
+            return textLines.join(" ");
+          }
+        }
+
+        return "";
+      }
+
+      function sanitizeFilename(raw) {
+        return raw
+          .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .replace(/[. ]+$/g, "")
+          .slice(0, 80);
+      }
+
+      function getSuggestedFilename(text) {
+        const firstCaption = parseFirstCaptionText(text);
+        const base = sanitizeFilename(firstCaption) || "caption";
+        return `${base}.txt`;
+      }
+
+      function ensureTxtExtension(name) {
+        const cleaned = sanitizeFilename(name);
+        const fallback = "caption.txt";
+
+        if (!cleaned) return fallback;
+        if (/\.txt$/i.test(cleaned)) return cleaned;
+        return `${cleaned}.txt`;
+      }
+
+      function setStatus(message) {
+        statusEl.textContent = message;
+      }
+
+      function applyAutoFilename() {
+        filenameEl.value = getSuggestedFilename(contentEl.value);
+        filenameTouched = false;
+      }
+
+      contentEl.addEventListener("input", () => {
+        if (!filenameTouched || !filenameEl.value.trim()) {
+          filenameEl.value = getSuggestedFilename(contentEl.value);
+        }
+      });
+
+      filenameEl.addEventListener("input", () => {
+        filenameTouched = true;
+      });
+
+      autoNameBtn.addEventListener("click", () => {
+        applyAutoFilename();
+        setStatus("SRT 첫 자막 기준으로 파일명을 제안했습니다.");
+      });
+
+      downloadBtn.addEventListener("click", () => {
+        const text = contentEl.value;
+        if (!text.trim()) {
+          setStatus("내용을 먼저 붙여넣어 주세요.");
+          return;
+        }
+
+        const filename = ensureTxtExtension(filenameEl.value);
+        filenameEl.value = filename;
+
+        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        setStatus(`다운로드 완료: ${filename}`);
+      });
+    </script>
+  </body>
+</html>
