@@ -176,22 +176,58 @@
 
       let filenameTouched = false;
 
+      function normalizeLineEndings(raw) {
+        return raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
+      }
+
+      function isTimecodeLine(line) {
+        return /^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(
+          line.trim()
+        );
+      }
+
+      function normalizeSrtSpacing(raw) {
+        const lines = normalizeLineEndings(raw).split("\n");
+        const out = [];
+
+        for (let i = 0; i < lines.length; i += 1) {
+          const current = lines[i];
+          const trimmed = current.trim();
+          const next = (lines[i + 1] || "").trim();
+          const isCueIndex = /^\d+$/.test(trimmed) && isTimecodeLine(next);
+          const startsCue = isCueIndex || isTimecodeLine(trimmed);
+          const prev = out.length > 0 ? out[out.length - 1].trim() : "";
+          const betweenIndexAndTimecode = /^\d+$/.test(prev) && isTimecodeLine(trimmed);
+
+          if (startsCue && out.length > 0 && prev !== "" && !betweenIndexAndTimecode) {
+            out.push("");
+          }
+
+          out.push(current);
+        }
+
+        return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+      }
+
       function parseFirstCaptionText(raw) {
-        const normalized = raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
+        const normalized = normalizeSrtSpacing(raw);
         const lines = normalized.split("\n");
 
         for (let i = 0; i < lines.length; i += 1) {
-          if (!lines[i].includes("-->")) continue;
+          if (!isTimecodeLine(lines[i])) continue;
 
           const textLines = [];
           for (let j = i + 1; j < lines.length; j += 1) {
             const line = lines[j].trim();
+            const next = (lines[j + 1] || "").trim();
+            const isCueIndex = /^\d+$/.test(line) && isTimecodeLine(next);
 
             if (!line) {
               if (textLines.length) break;
               continue;
             }
 
+            if (isCueIndex || isTimecodeLine(line)) break;
             textLines.push(line);
           }
 
@@ -204,12 +240,23 @@
       }
 
       function sanitizeFilename(raw) {
-        return raw
-          .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
-          .replace(/\s+/g, " ")
-          .trim()
-          .replace(/[. ]+$/g, "")
-          .slice(0, 80);
+        let cleaned = raw.normalize("NFKC");
+
+        try {
+          // Keep letters/numbers/spaces only. Emoji and symbols are removed.
+          cleaned = cleaned.replace(/[^\p{L}\p{N}\s]/gu, " ");
+        } catch (_err) {
+          // Fallback for older browsers.
+          cleaned = cleaned.replace(/[^0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ\s]/g, " ");
+        }
+
+        return cleaned.replace(/\s+/g, " ").trim().slice(0, 80);
+      }
+
+      function isLikelySrt(text) {
+        return /(?:^|\n)\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(
+          text
+        );
       }
 
       function getSuggestedFilename(text) {
@@ -218,12 +265,60 @@
         return `${base}.txt`;
       }
 
+      function prepareTextForDownload(text) {
+        const normalized = normalizeLineEndings(text);
+        if (!isLikelySrt(normalized)) return normalized;
+        return normalizeSrtSpacing(normalized);
+      }
+
+      function isKakaoInApp() {
+        return /KAKAOTALK/i.test(navigator.userAgent);
+      }
+
+      async function downloadTextFile(filename, text) {
+        const payload = prepareTextForDownload(text);
+        const blob = new Blob([payload], { type: "text/plain;charset=utf-8" });
+
+        // In Kakao in-app browser, native download can fail. Try share sheet first.
+        if (isKakaoInApp() && typeof File !== "undefined" && navigator.share) {
+          try {
+            const file = new File([blob], filename, { type: "text/plain;charset=utf-8" });
+            if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+              await navigator.share({ files: [file], title: filename });
+              return { ok: true, usedShare: true, payload };
+            }
+          } catch (err) {
+            if (err && err.name === "AbortError") {
+              return { ok: false, cancelled: true, payload };
+            }
+          }
+        }
+
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        // Secondary fallback for restricted in-app browsers.
+        if (isKakaoInApp()) {
+          const dataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(payload)}`;
+          window.open(dataUrl, "_blank", "noopener");
+        }
+
+        return { ok: true, usedShare: false, payload };
+      }
+
       function ensureTxtExtension(name) {
-        const cleaned = sanitizeFilename(name);
+        const withoutExt = (name || "").trim().replace(/\.txt$/i, "");
+        const cleaned = sanitizeFilename(withoutExt);
         const fallback = "caption.txt";
 
         if (!cleaned) return fallback;
-        if (/\.txt$/i.test(cleaned)) return cleaned;
         return `${cleaned}.txt`;
       }
 
@@ -251,7 +346,7 @@
         setStatus("SRT 첫 자막 기준으로 파일명을 제안했습니다.");
       });
 
-      downloadBtn.addEventListener("click", () => {
+      downloadBtn.addEventListener("click", async () => {
         const text = contentEl.value;
         if (!text.trim()) {
           setStatus("내용을 먼저 붙여넣어 주세요.");
@@ -261,15 +356,18 @@
         const filename = ensureTxtExtension(filenameEl.value);
         filenameEl.value = filename;
 
-        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        const result = await downloadTextFile(filename, text);
+        if (!result.ok && result.cancelled) {
+          setStatus("공유가 취소되었습니다.");
+          return;
+        }
+
+        if (isKakaoInApp()) {
+          setStatus(
+            `저장 시도 완료: ${filename} (카카오톡 브라우저에서는 공유 또는 외부 브라우저 열기가 더 안정적입니다.)`
+          );
+          return;
+        }
 
         setStatus(`다운로드 완료: ${filename}`);
       });
