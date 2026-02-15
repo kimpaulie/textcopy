@@ -214,15 +214,18 @@
         const arrowIndex = raw.indexOf("-->");
         const leftRaw = raw.slice(0, arrowIndex).trim();
         const rightRaw = raw.slice(arrowIndex + 3).trim();
-        const leftMatch = leftRaw.match(/^(\d{1,2}(?::\d{1,2}){0,2}(?:[,.]\d{1,3})?)(.*)$/);
-        const rightMatch = rightRaw.match(/^(\d{1,2}(?::\d{1,2}){0,2}(?:[,.]\d{1,3})?)(.*)$/);
-        if (!leftMatch && !rightMatch) return null;
+        const tokenPattern = /^(\d{1,2}(?::\d{1,2}){0,2}(?:[,.]\d{1,3})?)(.*)$/;
+        const leftMatch = leftRaw ? leftRaw.match(tokenPattern) : null;
+        const rightMatch = rightRaw ? rightRaw.match(tokenPattern) : null;
+
+        // Non-empty side that doesn't even look like a timestamp token is not a timecode line.
+        if ((leftRaw && !leftMatch) || (rightRaw && !rightMatch)) return null;
+        if (!leftRaw && !rightRaw) return null;
 
         const startToken = leftMatch ? leftMatch[1] : "";
         const endToken = rightMatch ? rightMatch[1] : "";
-        const startParsed = leftMatch ? parseTimestampToken(startToken) : null;
-        const endParsed = rightMatch ? parseTimestampToken(endToken) : null;
-        if (!leftMatch || !rightMatch) return null;
+        const startParsed = startToken ? parseTimestampToken(startToken) : null;
+        const endParsed = endToken ? parseTimestampToken(endToken) : null;
 
         const startSuffix = leftMatch ? leftMatch[2].trim() : "";
         const endSuffix = rightMatch ? rightMatch[2].trim() : "";
@@ -265,20 +268,69 @@
         return durations[Math.floor(durations.length / 2)];
       }
 
+      function normalizeSrtSpacingWithReport(raw) {
+        const lines = normalizeLineEndings(raw).split("\n");
+        const out = [];
+        let insertedBlankLines = 0;
+        let collapsedExtraBlankLines = 0;
+
+        for (let i = 0; i < lines.length; i += 1) {
+          const current = lines[i];
+          const trimmed = current.trim();
+          const next = (lines[i + 1] || "").trim();
+          const isCueIndex = /^\d+$/.test(trimmed) && isTimecodeLine(next);
+          const startsCue = isCueIndex || isTimecodeLine(trimmed);
+          const prev = out.length > 0 ? out[out.length - 1].trim() : "";
+          const betweenIndexAndTimecode = /^\d+$/.test(prev) && isTimecodeLine(trimmed);
+
+          if (startsCue && out.length > 0 && prev !== "" && !betweenIndexAndTimecode) {
+            out.push("");
+            insertedBlankLines += 1;
+          }
+
+          out.push(current);
+        }
+
+        const collapsed = out.join("\n").replace(/\n{3,}/g, (match) => {
+          collapsedExtraBlankLines += Math.max(0, match.length - 2);
+          return "\n\n";
+        });
+
+        return {
+          text: collapsed.trim(),
+          report: { insertedBlankLines, collapsedExtraBlankLines },
+        };
+      }
+
       function normalizeAndFixSrtTimings(raw) {
-        const spaced = normalizeSrtSpacing(raw);
-        const lines = spaced.split("\n");
+        const spacing = normalizeSrtSpacingWithReport(raw);
+        const lines = spacing.text.split("\n");
         const cues = [];
+        const report = {
+          insertedBlankLines: spacing.report.insertedBlankLines,
+          collapsedExtraBlankLines: spacing.report.collapsedExtraBlankLines,
+          malformedStartTimecodes: 0,
+          malformedEndTimecodes: 0,
+          filledStartTimes: 0,
+          filledEndTimes: 0,
+          overlapAdjustments: 0,
+          rangeFixes: 0,
+          standardizedTimecodes: 0,
+        };
 
         for (let i = 0; i < lines.length; i += 1) {
           const parsed = parseTimecodeLine(lines[i]);
           if (!parsed) continue;
+
+          if (!parsed.startParsed) report.malformedStartTimecodes += 1;
+          if (!parsed.endParsed) report.malformedEndTimecodes += 1;
 
           let startMs = parsed.startParsed ? parsed.startParsed.ms : null;
           let endMs = parsed.endParsed ? parsed.endParsed.ms : null;
 
           cues.push({
             lineIndex: i,
+            rawLine: lines[i],
             startMs,
             endMs,
             startSuffix: parsed.startSuffix,
@@ -287,7 +339,12 @@
         }
 
         if (!cues.length) {
-          return spaced;
+          const unchangedBase = normalizeLineEndings(raw).trim();
+          return {
+            text: spacing.text,
+            report,
+            changed: spacing.text !== unchangedBase,
+          };
         }
 
         const defaultDuration = inferDefaultCueDuration(cues);
@@ -301,34 +358,46 @@
             if (prevEnd != null) cue.startMs = prevEnd;
             else if (cue.endMs != null) cue.startMs = Math.max(0, cue.endMs - defaultDuration);
             else cue.startMs = 0;
+            report.filledStartTimes += 1;
           }
 
           if (prevEnd != null && cue.startMs < prevEnd) {
             cue.startMs = prevEnd;
+            report.overlapAdjustments += 1;
           }
 
+          let rangeFixed = false;
           if (cue.endMs == null) {
             if (nextStart != null && nextStart > cue.startMs) cue.endMs = nextStart;
             else cue.endMs = cue.startMs + defaultDuration;
+            report.filledEndTimes += 1;
           }
 
           if (cue.endMs <= cue.startMs) {
             if (nextStart != null && nextStart > cue.startMs) cue.endMs = nextStart;
             else cue.endMs = cue.startMs + defaultDuration;
+            rangeFixed = true;
           }
 
           if (cue.endMs <= cue.startMs) {
             cue.endMs = cue.startMs + 500;
+            rangeFixed = true;
+          }
+
+          if (rangeFixed) {
+            report.rangeFixes += 1;
           }
         }
 
         for (let i = 1; i < cues.length; i += 1) {
           if (cues[i].startMs < cues[i - 1].endMs) {
             cues[i].startMs = cues[i - 1].endMs;
+            report.overlapAdjustments += 1;
           }
 
           if (cues[i].endMs <= cues[i].startMs) {
             cues[i].endMs = cues[i].startMs + 500;
+            report.rangeFixes += 1;
           }
         }
 
@@ -338,33 +407,20 @@
           const end = formatTimestamp(cue.endMs);
           const startSuffix = cue.startSuffix ? ` ${cue.startSuffix}` : "";
           const endSuffix = cue.endSuffix ? ` ${cue.endSuffix}` : "";
-          lines[cue.lineIndex] = `${start}${startSuffix} --> ${end}${endSuffix}`;
+          const rewritten = `${start}${startSuffix} --> ${end}${endSuffix}`;
+          if (rewritten !== cue.rawLine) {
+            report.standardizedTimecodes += 1;
+          }
+          lines[cue.lineIndex] = rewritten;
         }
 
-        return lines.join("\n").trim();
+        const text = lines.join("\n").trim();
+        const unchangedBase = normalizeLineEndings(raw).trim();
+        return { text, report, changed: text !== unchangedBase };
       }
 
       function normalizeSrtSpacing(raw) {
-        const lines = normalizeLineEndings(raw).split("\n");
-        const out = [];
-
-        for (let i = 0; i < lines.length; i += 1) {
-          const current = lines[i];
-          const trimmed = current.trim();
-          const next = (lines[i + 1] || "").trim();
-          const isCueIndex = /^\d+$/.test(trimmed) && isTimecodeLine(next);
-          const startsCue = isCueIndex || isTimecodeLine(trimmed);
-          const prev = out.length > 0 ? out[out.length - 1].trim() : "";
-          const betweenIndexAndTimecode = /^\d+$/.test(prev) && isTimecodeLine(trimmed);
-
-          if (startsCue && out.length > 0 && prev !== "" && !betweenIndexAndTimecode) {
-            out.push("");
-          }
-
-          out.push(current);
-        }
-
-        return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+        return normalizeSrtSpacingWithReport(raw).text;
       }
 
       function parseFirstCaptionText(raw) {
@@ -423,8 +479,22 @@
 
       function prepareTextForDownload(text) {
         const normalized = normalizeLineEndings(text);
-        if (!isLikelySrt(normalized)) return normalized;
-        return normalizeAndFixSrtTimings(normalized);
+        if (!isLikelySrt(normalized)) {
+          return {
+            payload: normalized,
+            changed: normalized !== text,
+            isSrt: false,
+            report: null,
+          };
+        }
+
+        const fixed = normalizeAndFixSrtTimings(normalized);
+        return {
+          payload: fixed.text,
+          changed: fixed.changed,
+          isSrt: true,
+          report: fixed.report,
+        };
       }
 
       function isKakaoInApp() {
@@ -432,7 +502,8 @@
       }
 
       async function downloadTextFile(filename, text) {
-        const payload = prepareTextForDownload(text);
+        const prepared = prepareTextForDownload(text);
+        const payload = prepared.payload;
         const blob = new Blob([payload], { type: "text/plain;charset=utf-8" });
 
         // In Kakao in-app browser, native download can fail. Try share sheet first.
@@ -441,11 +512,11 @@
             const file = new File([blob], filename, { type: "text/plain;charset=utf-8" });
             if (!navigator.canShare || navigator.canShare({ files: [file] })) {
               await navigator.share({ files: [file], title: filename });
-              return { ok: true, usedShare: true, payload };
+              return { ok: true, usedShare: true, payload, prepared };
             }
           } catch (err) {
             if (err && err.name === "AbortError") {
-              return { ok: false, cancelled: true, payload };
+              return { ok: false, cancelled: true, payload, prepared };
             }
           }
         }
@@ -466,7 +537,7 @@
           window.open(dataUrl, "_blank", "noopener");
         }
 
-        return { ok: true, usedShare: false, payload };
+        return { ok: true, usedShare: false, payload, prepared };
       }
 
       function ensureTxtExtension(name) {
@@ -482,10 +553,80 @@
         statusEl.textContent = message;
       }
 
+      function buildAutoFixStatusMessage(report, changed) {
+        if (!report) return "";
+
+        const parts = [];
+        const malformedTotal = report.malformedStartTimecodes + report.malformedEndTimecodes;
+
+        if (malformedTotal > 0) parts.push(`오류 타임코드 ${malformedTotal}건`);
+        if (report.filledStartTimes > 0) parts.push(`시작시간 보정 ${report.filledStartTimes}건`);
+        if (report.filledEndTimes > 0) parts.push(`종료시간 보정 ${report.filledEndTimes}건`);
+        if (report.overlapAdjustments > 0) parts.push(`겹침 순서 보정 ${report.overlapAdjustments}건`);
+        if (report.rangeFixes > 0) parts.push(`길이 역전 보정 ${report.rangeFixes}건`);
+        if (report.insertedBlankLines > 0) parts.push(`블록 줄바꿈 ${report.insertedBlankLines}건`);
+        if (report.collapsedExtraBlankLines > 0) {
+          parts.push(`과다 빈줄 정리 ${report.collapsedExtraBlankLines}건`);
+        }
+        if (report.standardizedTimecodes > 0) {
+          parts.push(`타임코드 정규화 ${report.standardizedTimecodes}건`);
+        }
+
+        if (!parts.length) {
+          return changed ? "SRT 자동 정규화를 적용했습니다." : "SRT 인식됨: 보정할 오류가 없었습니다.";
+        }
+
+        return `자동 보정 완료: ${parts.join(", ")}`;
+      }
+
       function applyAutoFilename() {
         filenameEl.value = getSuggestedFilename(contentEl.value);
         filenameTouched = false;
       }
+
+      function applyAutoFixToCurrentContent(source) {
+        const prepared = prepareTextForDownload(contentEl.value);
+        if (!prepared.isSrt) {
+          if (source === "paste") {
+            setStatus("텍스트 붙여넣기 완료");
+          }
+          return prepared;
+        }
+
+        if (prepared.changed) {
+          contentEl.value = prepared.payload;
+        }
+
+        const fixMessage = buildAutoFixStatusMessage(prepared.report, prepared.changed);
+        if (fixMessage) {
+          setStatus(fixMessage);
+        }
+
+        return prepared;
+      }
+
+      contentEl.addEventListener("paste", (event) => {
+        const pasted = event.clipboardData ? event.clipboardData.getData("text") : "";
+        if (typeof pasted !== "string" || pasted.length === 0) return;
+
+        event.preventDefault();
+        const start = contentEl.selectionStart || 0;
+        const end = contentEl.selectionEnd || start;
+        const merged = contentEl.value.slice(0, start) + pasted + contentEl.value.slice(end);
+        contentEl.value = merged;
+
+        const prepared = applyAutoFixToCurrentContent("paste");
+
+        if (!filenameTouched || !filenameEl.value.trim()) {
+          filenameEl.value = getSuggestedFilename(contentEl.value);
+        }
+
+        const caret = prepared.changed
+          ? contentEl.value.length
+          : Math.min(contentEl.value.length, start + pasted.length);
+        contentEl.selectionStart = caret;
+        contentEl.selectionEnd = caret;
+      });
 
       contentEl.addEventListener("input", () => {
         if (!filenameTouched || !filenameEl.value.trim()) {
@@ -513,6 +654,13 @@
         filenameEl.value = filename;
 
         const result = await downloadTextFile(filename, text);
+        if (result.prepared && result.prepared.changed && contentEl.value !== result.prepared.payload) {
+          contentEl.value = result.prepared.payload;
+          if (!filenameTouched || !filenameEl.value.trim()) {
+            filenameEl.value = getSuggestedFilename(contentEl.value);
+          }
+        }
+
         if (!result.ok && result.cancelled) {
           setStatus("공유가 취소되었습니다.");
           return;
@@ -522,6 +670,15 @@
           setStatus(
             `저장 시도 완료: ${filename} (카카오톡 브라우저에서는 공유 또는 외부 브라우저 열기가 더 안정적입니다.)`
           );
+          return;
+        }
+
+        const fixMessage =
+          result.prepared && result.prepared.isSrt
+            ? buildAutoFixStatusMessage(result.prepared.report, result.prepared.changed)
+            : "";
+        if (fixMessage && result.prepared.changed) {
+          setStatus(`${fixMessage} / 다운로드 완료: ${filename}`);
           return;
         }
 
