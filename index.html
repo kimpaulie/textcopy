@@ -180,10 +180,20 @@
         return raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
       }
 
+      function isTimestampToken(token) {
+        return /^(\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{3}(?:\s+.*)?$/.test(token.trim());
+      }
+
       function isTimecodeLine(line) {
-        return /^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(
-          line.trim()
-        );
+        const raw = line.trim();
+        if (!raw.includes("-->")) return false;
+
+        const parts = raw.split("-->");
+        if (parts.length !== 2) return false;
+
+        const start = parts[0].trim();
+        const end = parts[1].trim();
+        return isTimestampToken(start) && isTimestampToken(end);
       }
 
       function normalizeSrtSpacing(raw) {
@@ -254,9 +264,7 @@
       }
 
       function isLikelySrt(text) {
-        return /(?:^|\n)\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(
-          text
-        );
+        return normalizeLineEndings(text).split("\n").some(isTimecodeLine);
       }
 
       function getSuggestedFilename(text) {
